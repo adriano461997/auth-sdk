@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.5.2] — 2026-12-23
+
+### Segurança
+
+- **O webhook aceitava avisos sem assinatura.** A assinatura só se conferia quando o cabeçalho vinha e havia
+  segredo: quem soubesse o endereço podia desligar contas (`user.deleted`), terminar sessões e mudar perfis.
+  Agora recusa sem assinatura, com assinatura errada, sem segredo e um aviso velho; o `event` e o `event_id` do
+  corpo assinado mandam sobre os cabeçalhos.
+
+### Adicionado
+
+- Suporte a Laravel 13 (`illuminate ^13.0`).
+- Testes (`composer test`).
+
+### Corrigido
+
+- Um aviso que falhava ficava marcado como tratado, e a repetição da central era ignorada.
+
+### Ao actualizar
+
+- **`HONGA_WEBHOOK_SECRET` passa a ser obrigatório**, igual ao segredo dos avisos do projecto na central. Sem
+  ele, todos os avisos são recusados (401).
+- O `X-Honga-Timestamp` passa a ser exigido (a central sempre o mandou). Os testes da aplicação que simulam
+  avisos têm de o pôr.
+- Com a configuração em cache, voltar a correr `php artisan config:cache` e recarregar os processos PHP.
+
 ## [1.5.0] — 2026-08-19
 
 ### Adicionado

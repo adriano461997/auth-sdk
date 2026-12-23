@@ -29,6 +29,12 @@ return [
 
     'webhook_secret' => env('HONGA_WEBHOOK_SECRET'),
 
+    // Segundos de folga no `X-Honga-Timestamp` (relógio e fila). Vazio ou 0: 300.
+    'webhook_tolerance' => env('HONGA_WEBHOOK_TOLERANCE') ?: 300,
+
+    // Idade máxima do `timestamp` assinado do corpo, que as repetições mantêm. Vazio ou 0: 72 horas.
+    'webhook_max_age' => env('HONGA_WEBHOOK_MAX_AGE') ?: 259200,
+
     /*
     |--------------------------------------------------------------------------
     | Webhook Idempotency & Versioning

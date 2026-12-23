@@ -4,10 +4,13 @@ namespace HongaYetu\AuthSDK\Http\Controllers;
 
 use HongaYetu\AuthSDK\HongaAuthClient;
 use HongaYetu\AuthSDK\Support\HongaLogger;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
 class WebhookController extends Controller
@@ -20,35 +23,65 @@ class WebhookController extends Controller
     }
 
     /**
-     * Handle incoming webhook from Honga Yetu
+     * Os eventos que mexem na conta de alguém: o tipo tem de vir no corpo assinado, o cabeçalho não o escolhe.
+     */
+    private const EVENTOS_SO_PELO_CORPO = [
+        'user.updated', 'user.deleted', 'session.revoked', 'user.bloqueado', 'user.desbloqueado',
+    ];
+
+    /**
+     * Handle incoming webhook from Honga Yetu.
+     *
+     * Só entra o que a central assinou: HMAC-SHA256 do corpo cru com o segredo dos avisos.
      */
     public function handle(Request $request): JsonResponse
     {
         $payload = $request->getContent();
-        $signature = $request->header('X-Honga-Signature');
-        $eventType = $request->header('X-Honga-Event');
-        $eventId = $request->header('X-Honga-Event-Id');
+        $signature = (string) $request->header('X-Honga-Signature');
 
         HongaLogger::debug('Webhook received', [
-            'event' => $eventType,
-            'event_id' => $eventId,
-            'has_signature' => ! empty($signature),
+            'event' => $request->header('X-Honga-Event'),
+            'event_id' => $request->header('X-Honga-Event-Id'),
+            'has_signature' => $signature !== '',
         ]);
 
-        $webhookSecret = config('honga-auth.webhook_secret');
+        $webhookSecret = (string) config('honga-auth.webhook_secret');
 
-        if ($webhookSecret && $signature) {
-            if (! $this->client->validateWebhookSignature($payload, $signature, $webhookSecret)) {
-                HongaLogger::warning('Invalid webhook signature');
+        // 401 e não 5xx: na central, um 5xx conta para o disjuntor do destino e atrasava os outros avisos.
+        if (trim($webhookSecret) === '') {
+            Log::error('Aviso da Honga Yetu recusado: falta o HONGA_WEBHOOK_SECRET.');
 
-                return response()->json(['error' => 'Invalid signature'], 401);
-            }
-            HongaLogger::debug('Webhook signature validated');
+            return response()->json(['error' => 'Webhook secret not configured'], 401);
+        }
+
+        if ($signature === '' || ! $this->client->validateWebhookSignature($payload, $signature, $webhookSecret)) {
+            return $this->recusar($request, $signature === '' ? 'sem assinatura' : 'assinatura errada', 'Invalid signature', 401);
         }
 
         $data = json_decode($payload, true);
-        $eventId = $eventId ?: ($data['event_id'] ?? null);
-        $eventType = $eventType ?: ($data['event'] ?? null);
+
+        if (! is_array($data)) {
+            return $this->recusar($request, 'corpo ilegível', 'Invalid payload', 400);
+        }
+
+        if (! $this->enviadoHaPouco($request) || ! $this->corpoRecente($data)) {
+            return $this->recusar($request, 'aviso velho', 'Stale webhook', 401);
+        }
+
+        // A assinatura cobre o corpo, não os cabeçalhos: manda o corpo, e o cabeçalho só o pode confirmar.
+        $noCorpo = is_string($data['event'] ?? null) ? $data['event'] : '';
+        $noCabecalho = (string) $request->header('X-Honga-Event');
+
+        if ($noCorpo !== '' && $noCabecalho !== '' && $noCorpo !== $noCabecalho) {
+            return $this->recusar($request, 'o evento do cabeçalho não é o do corpo', 'Event mismatch', 400);
+        }
+
+        if ($noCorpo === '' && in_array($noCabecalho, self::EVENTOS_SO_PELO_CORPO, true)) {
+            return $this->recusar($request, 'o corpo assinado não diz o evento', 'Missing event', 400);
+        }
+
+        $eventType = $noCorpo ?: $noCabecalho;
+        $eventId = (string) (($data['event_id'] ?? null) ?: $request->header('X-Honga-Event-Id'));
 
         HongaLogger::info('Processing webhook', [
             'event' => $eventType,
@@ -59,20 +92,92 @@ class WebhookController extends Controller
         // Idempotency guard: if we have already processed this event_id, return 200
         // immediately so the central marks the delivery as delivered and does not
         // retry. Requires the publishable migration create_webhook_honga_sso_processados.
-        if ($eventId && $this->markEventAsProcessed($eventId, (string) $eventType, $data)) {
+        if ($eventId !== '' && $this->markEventAsProcessed($eventId, $eventType, $data)) {
             // already processed previously
             HongaLogger::info('Webhook duplicate ignored', ['event_id' => $eventId]);
 
             return response()->json(['status' => 'duplicate']);
         }
 
-        return match ($eventType) {
-            'user.updated' => $this->handleUserUpdated($data),
-            'user.deleted' => $this->handleUserDeleted($data),
-            'user.logout' => $this->handleUserLogout($data),
-            'session.revoked' => $this->handleSessionRevoked($data),
-            default => response()->json(['status' => 'ignored']),
-        };
+        // Um aviso que falhou não fica como tratado: a repetição da central tem de o voltar a fazer.
+        try {
+            $resposta = match ($eventType) {
+                'user.updated' => $this->handleUserUpdated($data),
+                'user.deleted' => $this->handleUserDeleted($data),
+                'user.logout' => $this->handleUserLogout($data),
+                'session.revoked' => $this->handleSessionRevoked($data),
+                default => response()->json(['status' => 'ignored']),
+            };
+        } catch (\Throwable $e) {
+            $this->forgetEvent($eventId);
+
+            throw $e;
+        }
+
+        if ($resposta->getStatusCode() >= 400) {
+            $this->forgetEvent($eventId);
+        }
+
+        return $resposta;
+    }
+
+    protected function recusar(Request $request, string $motivo, string $erro, int $estado): JsonResponse
+    {
+        Log::warning('Aviso da Honga Yetu recusado: '.$motivo.'.', [
+            'evento' => $request->header('X-Honga-Event'),
+            'ip' => $request->ip(),
+        ]);
+
+        return response()->json(['error' => $erro], $estado);
+    }
+
+    /** O `X-Honga-Timestamp` é o desta tentativa (a central põe um novo em cada uma). */
+    protected function enviadoHaPouco(Request $request): bool
+    {
+        $marca = (string) $request->header('X-Honga-Timestamp');
+        // Uma variável vazia no `.env` chega como '' e não pode valer 0.
+        $folga = (int) config('honga-auth.webhook_tolerance') ?: 300;
+
+        return ctype_digit($marca) && abs(now()->timestamp - (int) $marca) <= $folga;
+    }
+
+    /**
+     * O `X-Honga-Timestamp` não é assinado; o `timestamp` do corpo é. A folga é larga por causa das repetições,
+     * que levam o mesmo corpo. Os avisos sem `timestamp` (`user.logout`, `logigate.*`) passam.
+     */
+    protected function corpoRecente(array $data): bool
+    {
+        if (! array_key_exists('timestamp', $data)) {
+            return true;
+        }
+
+        $momento = $this->momento($data);
+        $idadeMaxima = (int) config('honga-auth.webhook_max_age') ?: 259200;
+
+        return $momento !== null && now()->timestamp - intdiv($momento, 1_000_000) <= $idadeMaxima;
+    }
+
+    /** O `timestamp` do corpo em microssegundos. */
+    protected function momento(array $data): ?int
+    {
+        $valor = $data['timestamp'] ?? null;
+
+        if (! is_string($valor) || $valor === '') {
+            return null;
+        }
+
+        try {
+            return (int) Carbon::parse($valor)->format('Uu');
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    protected function forgetEvent(string $eventId): void
+    {
+        if ($eventId !== '' && Schema::hasTable('webhook_honga_sso_processados')) {
+            DB::table('webhook_honga_sso_processados')->where('event_id', $eventId)->delete();
+        }
     }
 
     /**
@@ -97,7 +202,7 @@ class WebhookController extends Controller
             ]);
 
             return false;
-        } catch (\Illuminate\Database\QueryException $e) {
+        } catch (QueryException $e) {
             // PK já existe = evento duplicado. O SQLSTATE varia por driver:
             // MySQL agrega tudo em 23000; PostgreSQL usa 23505 (unique_violation).
             // Só com 23000, cada redelivery em Postgres rebentava com 500 e a
