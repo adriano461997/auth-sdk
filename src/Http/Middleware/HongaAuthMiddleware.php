@@ -3,6 +3,7 @@
 namespace HongaYetu\AuthSDK\Http\Middleware;
 
 use Closure;
+use HongaYetu\AuthSDK\Exceptions\ContaHongaBloqueadaException;
 use HongaYetu\AuthSDK\Exceptions\InvalidTokenException;
 use HongaYetu\AuthSDK\HongaAuthClient;
 use Illuminate\Http\Request;
@@ -42,6 +43,8 @@ class HongaAuthMiddleware
             $request->attributes->set('honga_user', $userData['user'] ?? []);
             $request->attributes->set('honga_token', $token);
 
+        } catch (ContaHongaBloqueadaException $e) {
+            return response()->json($e->paraArray(), 401);
         } catch (InvalidTokenException $e) {
             return response()->json([
                 'error' => 'invalid_token',

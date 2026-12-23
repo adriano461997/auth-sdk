@@ -37,6 +37,25 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Bloqueio da conta Honga Yetu
+    |--------------------------------------------------------------------------
+    |
+    | `web`: recusar sozinho, nas rotas `web`, quem a central bloqueou (nas de
+    | API e nos painéis Filament põe-se o middleware `honga.conta`).
+    | `apagar_tokens`: apagar os tokens locais da pessoa quando o aviso chega.
+    | `cache`: onde se lembra que a tabela existe. Não uses a base de dados.
+    | Uma variável vazia conta como ligada.
+    |
+    */
+
+    'bloqueio' => [
+        'web' => env('HONGA_BLOQUEIO_WEB', true),
+        'apagar_tokens' => env('HONGA_BLOQUEIO_APAGAR_TOKENS', true),
+        'cache' => env('HONGA_BLOQUEIO_CACHE') ?: 'file',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Webhook Idempotency & Versioning
     |--------------------------------------------------------------------------
     |

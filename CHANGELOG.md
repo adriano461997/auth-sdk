@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.6.0] — por publicar
+
+### Adicionado
+
+- Bloqueio da conta Honga Yetu: a `ContaHongaBloqueadaException` (o 401 `conta_honga_bloqueada` no `validate`,
+  no `refresh` e na troca do código), os eventos `user.bloqueado` e `user.desbloqueado`, o middleware
+  `honga.conta`, a tabela `honga_contas_bloqueadas` e os eventos Laravel `ContaHongaBloqueada` e
+  `ContaHongaDesbloqueada`. O contrato está em `docs/webhooks.md`.
+
+### Ao actualizar
+
+- Publicar a tabela do bloqueio: `php artisan vendor:publish --tag=honga-auth-bloqueio` e `php artisan migrate`.
+- Nas rotas `web`, quem estiver bloqueado passa a ser recusado sozinho.
+- **Obrigatório nas rotas de API e nos painéis Filament:** pôr o middleware `honga.conta`. Sem ele, o bloqueio
+  não fecha as aplicações móveis (`docs/webhooks.md`).
+- Sem a tabela nada se parte, mas as sessões em `redis`, `file` ou `cookie` não fecham.
+
 ## [1.5.2] — 2026-12-23
 
 ### Segurança

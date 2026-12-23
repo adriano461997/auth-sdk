@@ -50,6 +50,11 @@ class InstallCommand extends Command
             '--tag' => 'honga-auth-migrations',
             '--force' => $this->option('force'),
         ]);
+
+        $this->call('vendor:publish', [
+            '--tag' => 'honga-auth-bloqueio',
+            '--force' => $this->option('force'),
+        ]);
     }
 
     protected function addEnvVariables(): void

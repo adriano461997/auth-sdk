@@ -2,8 +2,10 @@
 
 namespace HongaYetu\AuthSDK;
 
+use HongaYetu\AuthSDK\Exceptions\ContaHongaBloqueadaException;
 use HongaYetu\AuthSDK\Exceptions\HongaAuthException;
 use HongaYetu\AuthSDK\Exceptions\InvalidTokenException;
+use HongaYetu\AuthSDK\Support\ContasBloqueadas;
 use HongaYetu\AuthSDK\Support\HongaLogger;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -63,6 +65,9 @@ class HongaAuthClient
             'redirect_uri' => $redirectUri,
         ]);
 
+        // Um bloqueio que chegue enquanto se espera pela resposta é mais novo do que ela e fica.
+        $inicio = (int) now()->format('Uu');
+
         $response = Http::post($this->baseUrl.'/oauth/token', [
             'grant_type' => 'authorization_code',
             'code' => $code,
@@ -73,6 +78,11 @@ class HongaAuthClient
 
         if (! $response->successful()) {
             $error = $response->json();
+
+            if ($bloqueada = ContaHongaBloqueadaException::daResposta($response->status(), $error)) {
+                throw $bloqueada;
+            }
+
             HongaLogger::error('Token exchange failed', [
                 'status' => $response->status(),
                 'error' => $error,
@@ -92,6 +102,10 @@ class HongaAuthClient
             'expires_in' => $data['expires_in'] ?? null,
         ]);
 
+        if (($hongaUserId = (int) ($data['user']['id'] ?? 0)) > 0) {
+            app(ContasBloqueadas::class)->esquecer($hongaUserId, $inicio);
+        }
+
         return $data;
     }
 
@@ -99,6 +113,7 @@ class HongaAuthClient
      * Validate access token and get user data
      *
      * @throws InvalidTokenException
+     * @throws ContaHongaBloqueadaException a conta está bloqueada (é também uma `InvalidTokenException`)
      */
     public function validateToken(string $token): array
     {
@@ -108,7 +123,7 @@ class HongaAuthClient
             'cache_key' => $cacheKey,
         ]);
 
-        return Cache::remember($cacheKey, now()->addMinutes($this->cacheMinutes), function () use ($token) {
+        $data = Cache::remember($cacheKey, now()->addMinutes($this->cacheMinutes), function () use ($token) {
             HongaLogger::debug('Token not in cache, calling API');
 
             $response = Http::withToken($token)
@@ -118,6 +133,11 @@ class HongaAuthClient
                 HongaLogger::warning('Token validation failed', [
                     'status' => $response->status(),
                 ]);
+
+                if ($bloqueada = ContaHongaBloqueadaException::daResposta($response->status(), $response->json())) {
+                    throw $bloqueada;
+                }
+
                 throw new InvalidTokenException('Token inválido ou expirado');
             }
 
@@ -134,6 +154,16 @@ class HongaAuthClient
 
             return $data;
         });
+
+        // A resposta em cache pode ser de antes do bloqueio.
+        $hongaUserId = (int) ($data['user']['id'] ?? 0);
+        $bloqueio = $hongaUserId > 0 ? app(ContasBloqueadas::class)->bloqueio($hongaUserId) : null;
+
+        if ($bloqueio !== null) {
+            throw new ContaHongaBloqueadaException($bloqueio['motivo'], $bloqueio['contacto']);
+        }
+
+        return $data;
     }
 
     /**
@@ -147,6 +177,12 @@ class HongaAuthClient
             ->post($this->baseUrl.'/api/v1/auth/refresh');
 
         if (! $response->successful()) {
+            if ($bloqueada = ContaHongaBloqueadaException::daResposta($response->status(), $response->json())) {
+                $this->invalidateTokenCache($token);
+
+                throw $bloqueada;
+            }
+
             throw new HongaAuthException('Erro ao renovar token', $response->status());
         }
 

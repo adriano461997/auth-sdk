@@ -2,13 +2,19 @@
 
 namespace HongaYetu\AuthSDK\Http\Controllers;
 
+use HongaYetu\AuthSDK\Events\ContaHongaBloqueada;
+use HongaYetu\AuthSDK\Events\ContaHongaDesbloqueada;
+use HongaYetu\AuthSDK\Exceptions\ContaHongaBloqueadaException;
 use HongaYetu\AuthSDK\HongaAuthClient;
+use HongaYetu\AuthSDK\Support\ContasBloqueadas;
 use HongaYetu\AuthSDK\Support\HongaLogger;
+use HongaYetu\AuthSDK\Support\SessoesLocais;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -28,6 +34,15 @@ class WebhookController extends Controller
     private const EVENTOS_SO_PELO_CORPO = [
         'user.updated', 'user.deleted', 'session.revoked', 'user.bloqueado', 'user.desbloqueado',
     ];
+
+    /**
+     * O estado mais novo ganha pelo `timestamp`, por isso estes não têm idade máxima: um bloqueio que demorou
+     * dias a chegar continua a valer.
+     */
+    private const EVENTOS_DO_BLOQUEIO = ['user.bloqueado', 'user.desbloqueado'];
+
+    /** Sem a tabela só se fecham as sessões: o aviso não fica como tratado, para se poder repetir depois. */
+    private const SEM_TABELA = 'sem_tabela';
 
     /**
      * Handle incoming webhook from Honga Yetu.
@@ -64,7 +79,9 @@ class WebhookController extends Controller
             return $this->recusar($request, 'corpo ilegível', 'Invalid payload', 400);
         }
 
-        if (! $this->enviadoHaPouco($request) || ! $this->corpoRecente($data)) {
+        $semIdade = in_array($data['event'] ?? null, self::EVENTOS_DO_BLOQUEIO, true);
+
+        if (! $this->enviadoHaPouco($request) || (! $semIdade && ! $this->corpoRecente($data))) {
             return $this->recusar($request, 'aviso velho', 'Stale webhook', 401);
         }
 
@@ -83,6 +100,17 @@ class WebhookController extends Controller
         $eventType = $noCorpo ?: $noCabecalho;
         $eventId = (string) (($data['event_id'] ?? null) ?: $request->header('X-Honga-Event-Id'));
 
+        // Os do bloqueio fazem sair pessoas: tudo o que os define vem assinado.
+        if (in_array($eventType, self::EVENTOS_DO_BLOQUEIO, true)
+            && (empty($data['event_id']) || $this->momento($data) === null)) {
+            return $this->recusar($request, 'bloqueio sem event_id ou timestamp', 'Invalid payload', 400);
+        }
+
+        // Um momento no futuro ganhava a todos os avisos seguintes, e ninguém voltava a mudar o estado da conta.
+        if (in_array($eventType, self::EVENTOS_DO_BLOQUEIO, true) && $this->noFuturo($data)) {
+            return $this->recusar($request, 'bloqueio com um momento no futuro', 'Invalid timestamp', 401);
+        }
+
         HongaLogger::info('Processing webhook', [
             'event' => $eventType,
             'event_id' => $eventId,
@@ -92,8 +120,11 @@ class WebhookController extends Controller
         // Idempotency guard: if we have already processed this event_id, return 200
         // immediately so the central marks the delivery as delivered and does not
         // retry. Requires the publishable migration create_webhook_honga_sso_processados.
-        if ($eventId !== '' && $this->markEventAsProcessed($eventId, $eventType, $data)) {
-            // already processed previously
+        // Os do bloqueio só se marcam no fim: se o processo morresse a meio, a repetição não fazia nada e a pessoa
+        // continuava dentro. Repeti-los não estraga, porque o momento do aviso manda.
+        $marcarNoFim = in_array($eventType, self::EVENTOS_DO_BLOQUEIO, true);
+
+        if ($eventId !== '' && ($marcarNoFim ? $this->jaTratado($eventId) : $this->markEventAsProcessed($eventId, $eventType, $data))) {
             HongaLogger::info('Webhook duplicate ignored', ['event_id' => $eventId]);
 
             return response()->json(['status' => 'duplicate']);
@@ -105,6 +136,8 @@ class WebhookController extends Controller
                 'user.updated' => $this->handleUserUpdated($data),
                 'user.deleted' => $this->handleUserDeleted($data),
                 'user.logout' => $this->handleUserLogout($data),
+                'user.bloqueado' => $this->handleUserBloqueado($data),
+                'user.desbloqueado' => $this->handleUserDesbloqueado($data),
                 'session.revoked' => $this->handleSessionRevoked($data),
                 default => response()->json(['status' => 'ignored']),
             };
@@ -116,6 +149,8 @@ class WebhookController extends Controller
 
         if ($resposta->getStatusCode() >= 400) {
             $this->forgetEvent($eventId);
+        } elseif ($marcarNoFim && ($resposta->getData(true)['status'] ?? null) !== self::SEM_TABELA) {
+            $this->markEventAsProcessed($eventId, $eventType, $data);
         }
 
         return $resposta;
@@ -129,6 +164,19 @@ class WebhookController extends Controller
         ]);
 
         return response()->json(['error' => $erro], $estado);
+    }
+
+    protected function noFuturo(array $data): bool
+    {
+        $folga = (int) config('honga-auth.webhook_tolerance') ?: 300;
+
+        return intdiv((int) $this->momento($data), 1_000_000) > now()->timestamp + $folga;
+    }
+
+    protected function jaTratado(string $eventId): bool
+    {
+        return Schema::hasTable('webhook_honga_sso_processados')
+            && DB::table('webhook_honga_sso_processados')->where('event_id', $eventId)->exists();
     }
 
     /** O `X-Honga-Timestamp` é o desta tentativa (a central põe um novo em cada uma). */
@@ -178,6 +226,70 @@ class WebhookController extends Controller
         if ($eventId !== '' && Schema::hasTable('webhook_honga_sso_processados')) {
             DB::table('webhook_honga_sso_processados')->where('event_id', $eventId)->delete();
         }
+    }
+
+    protected function handleUserBloqueado(array $data): JsonResponse
+    {
+        $hongaUserId = (int) ($data['honga_user_id'] ?? 0);
+
+        if ($hongaUserId <= 0) {
+            return response()->json(['error' => 'Missing honga_user_id'], 400);
+        }
+
+        $motivo = is_string($data['motivo'] ?? null) ? $data['motivo'] : '';
+        $contacto = is_string($data['contacto'] ?? null) ? $data['contacto'] : ContaHongaBloqueadaException::CONTACTO;
+
+        $aplicado = app(ContasBloqueadas::class)->aplicar($hongaUserId, true, (int) $this->momento($data), $motivo, $contacto);
+
+        if ($aplicado === false) {
+            return response()->json(['status' => 'ignored']);
+        }
+
+        $utilizadores = $this->utilizadores($hongaUserId);
+
+        if ($utilizadores === null) {
+            return response()->json(['error' => 'User model not configured'], 500);
+        }
+
+        $sessoes = app(SessoesLocais::class);
+        $utilizadores->each(fn ($user) => $sessoes->terminar($user));
+
+        event(new ContaHongaBloqueada($hongaUserId, $motivo, $contacto, $utilizadores));
+
+        return response()->json(['status' => $aplicado === null ? self::SEM_TABELA : 'ok']);
+    }
+
+    protected function handleUserDesbloqueado(array $data): JsonResponse
+    {
+        $hongaUserId = (int) ($data['honga_user_id'] ?? 0);
+
+        if ($hongaUserId <= 0) {
+            return response()->json(['error' => 'Missing honga_user_id'], 400);
+        }
+
+        $aplicado = app(ContasBloqueadas::class)->aplicar($hongaUserId, false, (int) $this->momento($data));
+
+        if ($aplicado === false) {
+            return response()->json(['status' => 'ignored']);
+        }
+
+        event(new ContaHongaDesbloqueada($hongaUserId, $this->utilizadores($hongaUserId) ?? collect()));
+
+        return response()->json(['status' => $aplicado === null ? self::SEM_TABELA : 'ok']);
+    }
+
+    /** `null` quando o modelo dos utilizadores não está configurado. */
+    protected function utilizadores(int $hongaUserId): ?Collection
+    {
+        $userModel = config('honga-auth.user_model');
+
+        if (! $userModel || ! class_exists($userModel)) {
+            HongaLogger::error('User model not configured');
+
+            return null;
+        }
+
+        return collect($userModel::where('honga_user_id', $hongaUserId)->get()->all());
     }
 
     /**

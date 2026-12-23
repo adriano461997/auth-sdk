@@ -2,11 +2,13 @@
 
 namespace HongaYetu\AuthSDK\Http\Controllers;
 
+use HongaYetu\AuthSDK\Exceptions\ContaHongaBloqueadaException;
 use HongaYetu\AuthSDK\Exceptions\HongaAuthException;
 use HongaYetu\AuthSDK\HongaAuthClient;
 use HongaYetu\AuthSDK\Support\HongaLogger;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Session;
@@ -173,6 +175,20 @@ class OAuthCallbackController extends Controller
                 config('honga-auth.routes.home_route', '/')
             );
 
+        } catch (ContaHongaBloqueadaException $e) {
+            // Uma sessão que já houvesse neste browser não sobrevive à recusa, nem um registo por acabar.
+            Session::forget(['honga_access_token', 'honga_token_expires_at', 'honga_session_id', 'honga_pending_user']);
+
+            if (Auth::check()) {
+                Auth::logout();
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+            }
+
+            return redirect()
+                ->route(config('honga-auth.routes.login_route', 'login'))
+                ->with('error', $e->getMessage())
+                ->with('honga_conta_bloqueada', $e->paraArray());
         } catch (HongaAuthException $e) {
             HongaLogger::error('Token exchange failed', [
                 'error' => $e->getMessage(),
@@ -220,7 +236,7 @@ class OAuthCallbackController extends Controller
      * This is called by Honga Yetu via hidden iframes to silently
      * terminate the session in this app without user interaction
      */
-    public function logoutSilent(Request $request): \Illuminate\Http\Response
+    public function logoutSilent(Request $request): Response
     {
         $sessionId = $request->get('session_id');
 
